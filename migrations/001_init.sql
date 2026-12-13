@@ -1,0 +1,2 @@
+-- Initial PostgreSQL + pgvector schema migration (to be implemented in Phase 3)
+-- Tables: sessions, messages, memories, routing_logs
