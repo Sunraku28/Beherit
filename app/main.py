@@ -16,7 +16,10 @@ from app.providers.base import BaseProviderAdapter
 from app.providers.gemini import GeminiAdapter
 from app.providers.groq import GroqAdapter
 from app.providers.ollama import OllamaAdapter
+from app.routing.classifier import ComplexityClassifier
+from app.routing.pii_scanner import PIIScanner
 from app.routing.quota_manager import QuotaManager
+from app.routing.router import HybridRouter
 
 
 ADAPTER_CLASSES: dict[str, type[BaseProviderAdapter]] = {
@@ -41,7 +44,11 @@ def build_providers(
     return providers
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    load_classifier: bool = True,
+) -> FastAPI:
     """Create and configure the FastAPI proxy application."""
     resolved_settings = settings or get_settings()
 
@@ -59,24 +66,46 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             name: cfg for name, cfg in provider_configs.items() if cfg.is_configured
         }
 
-        application.state.settings = resolved_settings
-        application.state.http_client = client
-        application.state.providers = build_providers(active_configs, client)
-        application.state.quota_manager = QuotaManager(
+        providers = build_providers(active_configs, client)
+        quota_manager = QuotaManager(
             active_configs,
             default_cooldown_seconds=resolved_settings.provider_cooldown_seconds,
         )
+        pii_scanner = PIIScanner()
+        classifier = ComplexityClassifier(
+            model_id=resolved_settings.complexity_model_id,
+        )
+        if load_classifier:
+            await classifier.load()
+
+        hybrid_router = HybridRouter(
+            settings=resolved_settings,
+            providers=providers,
+            quota_manager=quota_manager,
+            pii_scanner=pii_scanner,
+            classifier=classifier,
+        )
+
+        application.state.settings = resolved_settings
+        application.state.http_client = client
+        application.state.providers = providers
+        application.state.quota_manager = quota_manager
+        application.state.pii_scanner = pii_scanner
+        application.state.classifier = classifier
+        application.state.router = hybrid_router
+
         try:
             yield
         finally:
+            classifier.close()
             await client.aclose()
 
     application = FastAPI(
         title="Beherit — Hybrid Local-Cloud LLM Router",
-        version="0.1.0",
+        version="0.2.0",
         description=(
-            "Drop-in OpenAI-compatible local proxy with streaming pass-through, "
-            "429 circuit-breaker fallback, and privacy-scoped shared memory."
+            "Drop-in OpenAI-compatible local proxy with 2-stage waterfall routing, "
+            "deterministic PII hard-locking, streaming pass-through, and 429 fallback."
         ),
         lifespan=lifespan,
     )
@@ -87,12 +116,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def health(request: Request) -> dict[str, Any]:
         providers: dict[str, BaseProviderAdapter] = request.app.state.providers
         quota_manager: QuotaManager = request.app.state.quota_manager
+        classifier: ComplexityClassifier = request.app.state.classifier
         return {
             "status": "ok",
             "configured_providers": {
                 name: adapter.model for name, adapter in providers.items()
             },
             "fallback_order": request.app.state.settings.get_fallback_order(),
+            "classifier": classifier.get_status(),
             "quotas": quota_manager.get_status(),
         }
 
