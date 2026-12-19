@@ -146,7 +146,7 @@ async def test_gemini_wire_translation_and_429_fallback_to_ollama() -> None:
             },
         )
 
-    app = create_app(_make_settings())
+    app = create_app(_make_settings(), load_classifier=False)
     async with app.router.lifespan_context(app):
         _attach_mock_transport(app, handler)
         transport = httpx.ASGITransport(app=app)
@@ -155,7 +155,7 @@ async def test_gemini_wire_translation_and_429_fallback_to_ollama() -> None:
             r1 = await client.post(
                 "/v1/chat/completions",
                 json={
-                    "model": "auto",
+                    "model": "gemini",
                     "messages": [
                         {"role": "system", "content": "Be concise."},
                         {"role": "user", "content": "Hi"},
@@ -170,7 +170,7 @@ async def test_gemini_wire_translation_and_429_fallback_to_ollama() -> None:
             # 2. Gemini returns 429 -> seamless fallback to Ollama
             r2 = await client.post(
                 "/v1/chat/completions",
-                json={"model": "auto", "messages": [{"role": "user", "content": "Hi again"}]},
+                json={"model": "gemini", "messages": [{"role": "user", "content": "Hi again"}]},
             )
             assert r2.status_code == 200
             assert r2.headers["X-Router-Provider"] == "ollama"
@@ -181,7 +181,7 @@ async def test_gemini_wire_translation_and_429_fallback_to_ollama() -> None:
             gemini_calls_before = len([c for c in calls if "gemini.local" in c])
             r3 = await client.post(
                 "/v1/chat/completions",
-                json={"model": "auto", "messages": [{"role": "user", "content": "Third"}]},
+                json={"model": "gemini", "messages": [{"role": "user", "content": "Third"}]},
             )
             assert r3.status_code == 200
             assert r3.headers["X-Router-Provider"] == "ollama"
@@ -210,7 +210,7 @@ async def test_streaming_pre_first_token_429_fallback_with_openai_sdk() -> None:
             content=sse_body.encode("utf-8"),
         )
 
-    app = create_app(_make_settings())
+    app = create_app(_make_settings(), load_classifier=False)
     async with app.router.lifespan_context(app):
         _attach_mock_transport(app, handler)
         asgi_http = httpx.AsyncClient(
@@ -224,7 +224,7 @@ async def test_streaming_pre_first_token_429_fallback_with_openai_sdk() -> None:
         )
         try:
             stream = await sdk_client.chat.completions.create(
-                model="auto",
+                model="gemini",
                 messages=[{"role": "user", "content": "Say hello"}],
                 stream=True,
             )
@@ -252,7 +252,7 @@ async def test_gemini_sse_streaming_translation_with_openai_sdk() -> None:
             content=sse_body.encode("utf-8"),
         )
 
-    app = create_app(_make_settings())
+    app = create_app(_make_settings(), load_classifier=False)
     async with app.router.lifespan_context(app):
         _attach_mock_transport(app, handler)
         asgi_http = httpx.AsyncClient(

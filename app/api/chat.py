@@ -9,7 +9,6 @@ from typing import Any
 from fastapi import APIRouter, Header, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from app.config import Settings
 from app.providers.base import (
     BaseProviderAdapter,
     ChatCompletionRequest,
@@ -18,6 +17,7 @@ from app.providers.base import (
     ProviderUnavailableError,
 )
 from app.routing.quota_manager import QuotaManager
+from app.routing.router import HybridRouter, RoutingDecision
 
 logger = logging.getLogger(__name__)
 
@@ -39,51 +39,39 @@ def _openai_error(status_code: int, message: str, error_type: str) -> JSONRespon
     )
 
 
-def _resolve_candidates(
-    requested_model: str,
-    preferred_provider: str | None,
-    providers: dict[str, BaseProviderAdapter],
-    fallback_order: list[str],
-) -> list[tuple[str, str | None]]:
-    """Build an ordered list of `(provider_name, model_override)` candidates."""
-    candidates: list[tuple[str, str | None]] = []
-    seen: set[str] = set()
-
-    def _add(name: str, model_override: str | None = None) -> None:
-        if name in providers and name not in seen:
-            candidates.append((name, model_override))
-            seen.add(name)
-
-    # 1. Explicit header override (useful for testing & client pinning)
-    if preferred_provider:
-        _add(preferred_provider.strip().lower())
-
-    # 2. Model-based targeting ("provider/model", provider name, or exact configured model)
-    raw_model = requested_model.strip()
-    lower_model = raw_model.lower()
-    if lower_model and lower_model != "auto":
-        if "/" in raw_model:
-            prefix, sub_model = raw_model.split("/", 1)
-            prefix_lower = prefix.lower()
-            if prefix_lower in providers and sub_model:
-                _add(prefix_lower, sub_model)
-        elif lower_model in providers:
-            _add(lower_model)
-        else:
-            for name, adapter in providers.items():
-                if adapter.model.lower() == lower_model:
-                    _add(name, raw_model)
-                    break
-
-    # 3. Default configured fallback chain
-    for name in fallback_order:
-        _add(name)
-
-    # 4. Any remaining configured adapters not explicitly listed in fallback_order
-    for name in providers:
-        _add(name)
-
-    return candidates
+def _build_router_headers(
+    *,
+    decision: RoutingDecision,
+    provider_name: str,
+    model_used: str,
+    fallback_triggered: bool,
+    total_latency_ms: float,
+    session_id: str | None,
+    streaming: bool,
+) -> dict[str, str]:
+    """Build standard debug and telemetry response headers."""
+    complexity_str = (
+        f"{decision.complexity_score:.4f}"
+        if decision.complexity_score is not None
+        else "skipped"
+    )
+    headers = {
+        "X-Router-Provider": provider_name,
+        "X-Router-Model": model_used,
+        "X-Router-Fallback": str(fallback_triggered).lower(),
+        "X-Router-Complexity": complexity_str,
+        "X-Router-Sensitivity": decision.sensitivity,
+        "X-Router-Stage": decision.stage,
+        "X-Router-Reason": decision.reason,
+        "X-Router-Overhead-Ms": f"{decision.routing_latency_ms:.2f}",
+        "X-Router-Latency-Ms": f"{total_latency_ms:.2f}",
+    }
+    if streaming:
+        headers["Cache-Control"] = "no-cache"
+        headers["X-Accel-Buffering"] = "no"
+    if session_id:
+        headers["X-Session-Id"] = session_id
+    return headers
 
 
 @router.get("/models")
@@ -120,11 +108,11 @@ async def chat_completions(
         default=None, alias="X-Preferred-Provider"
     ),
 ):
-    """Drop-in OpenAI `/v1/chat/completions` proxy with streaming and 429 fallback."""
+    """Drop-in OpenAI `/v1/chat/completions` proxy with 2-stage routing and fallback."""
     started_at = time.perf_counter()
-    settings: Settings = request.app.state.settings
     providers: dict[str, BaseProviderAdapter] = request.app.state.providers
     quota_manager: QuotaManager = request.app.state.quota_manager
+    hybrid_router: HybridRouter = request.app.state.router
 
     if not providers:
         return _openai_error(
@@ -133,18 +121,39 @@ async def chat_completions(
             "service_unavailable",
         )
 
-    candidates = _resolve_candidates(
-        requested_model=payload.model,
+    decision = await hybrid_router.route(
+        payload,
         preferred_provider=x_preferred_provider,
-        providers=providers,
-        fallback_order=settings.get_fallback_order(),
     )
+
+    if not decision.candidates:
+        if decision.privacy_locked:
+            return _openai_error(
+                503,
+                "Sensitive content detected (local_only), but no local provider is configured. "
+                "Cloud routing is strictly blocked.",
+                "privacy_local_unavailable",
+            )
+        return _openai_error(
+            503,
+            "No eligible providers available for this request.",
+            "service_unavailable",
+        )
 
     errors: list[str] = []
     fallback_triggered = False
 
-    for idx, (provider_name, model_override) in enumerate(candidates):
+    for idx, (provider_name, model_override) in enumerate(decision.candidates):
         adapter = providers[provider_name]
+
+        # Defense-in-depth privacy guard: never dispatch a local_only turn to cloud
+        if decision.privacy_locked and adapter.config.kind != "local":
+            logger.error(
+                "Blocked attempted cloud dispatch to %s for local_only request.",
+                provider_name,
+            )
+            continue
+
         if not quota_manager.try_acquire(provider_name):
             remaining = quota_manager.cooldown_remaining(provider_name)
             reason = (
@@ -168,18 +177,15 @@ async def chat_completions(
                 )
                 quota_manager.record_success(provider_name)
                 latency_ms = (time.perf_counter() - started_at) * 1000.0
-                headers = {
-                    "Cache-Control": "no-cache",
-                    "X-Accel-Buffering": "no",
-                    "X-Router-Provider": provider_name,
-                    "X-Router-Model": used_model,
-                    "X-Router-Fallback": str(fallback_triggered).lower(),
-                    "X-Router-Complexity": "n/a",
-                    "X-Router-Sensitivity": "unclassified",
-                    "X-Router-Latency-Ms": f"{latency_ms:.2f}",
-                }
-                if x_session_id:
-                    headers["X-Session-Id"] = x_session_id
+                headers = _build_router_headers(
+                    decision=decision,
+                    provider_name=provider_name,
+                    model_used=used_model,
+                    fallback_triggered=fallback_triggered,
+                    total_latency_ms=latency_ms,
+                    session_id=x_session_id,
+                    streaming=True,
+                )
                 return StreamingResponse(
                     stream_iter,
                     media_type="text/event-stream",
@@ -189,16 +195,15 @@ async def chat_completions(
             result = await adapter.complete(payload, model_override=model_override)
             quota_manager.record_success(provider_name)
             latency_ms = (time.perf_counter() - started_at) * 1000.0
-            headers = {
-                "X-Router-Provider": provider_name,
-                "X-Router-Model": used_model,
-                "X-Router-Fallback": str(fallback_triggered).lower(),
-                "X-Router-Complexity": "n/a",
-                "X-Router-Sensitivity": "unclassified",
-                "X-Router-Latency-Ms": f"{latency_ms:.2f}",
-            }
-            if x_session_id:
-                headers["X-Session-Id"] = x_session_id
+            headers = _build_router_headers(
+                decision=decision,
+                provider_name=provider_name,
+                model_used=used_model,
+                fallback_triggered=fallback_triggered,
+                total_latency_ms=latency_ms,
+                session_id=x_session_id,
+                streaming=False,
+            )
             return JSONResponse(content=result, headers=headers)
 
         except ProviderRateLimitError as exc:
@@ -231,9 +236,16 @@ async def chat_completions(
             continue
 
         except ProviderError as exc:
-            # Non-retryable 4xx client error from upstream; surface directly.
             logger.error("Non-retryable error from %s: %s", provider_name, exc.message)
             return _openai_error(exc.status_code, exc.message, "invalid_request_error")
+
+    if decision.privacy_locked:
+        return _openai_error(
+            503,
+            "Sensitive content detected (local_only) and local provider failed; "
+            "cloud fallback is blocked: " + "; ".join(errors),
+            "privacy_local_unavailable",
+        )
 
     return _openai_error(
         503,
